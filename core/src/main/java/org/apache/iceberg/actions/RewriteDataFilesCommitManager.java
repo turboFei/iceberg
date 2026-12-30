@@ -26,6 +26,8 @@ import org.apache.iceberg.exceptions.CleanableFailure;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
+import org.apache.iceberg.relocated.com.google.common.collect.Maps;
+import org.apache.iceberg.relocated.com.google.common.collect.Sets;
 import org.apache.iceberg.util.DataFileSet;
 import org.apache.iceberg.util.DeleteFileSet;
 import org.apache.iceberg.util.Tasks;
@@ -84,6 +86,19 @@ public class RewriteDataFilesCommitManager {
    * @param fileGroups fileSets to commit
    */
   public void commitFileGroups(Set<RewriteFileGroup> fileGroups) {
+    // a group that was refreshed to a later snapshot is validated from that snapshot, so groups
+    // are committed together only when they share a baseline
+    Map<Long, Set<RewriteFileGroup>> groupsByBaseline = Maps.newLinkedHashMap();
+    for (RewriteFileGroup group : fileGroups) {
+      long baseline =
+          group.baselineSnapshotId() != null ? group.baselineSnapshotId() : startingSnapshotId;
+      groupsByBaseline.computeIfAbsent(baseline, id -> Sets.newLinkedHashSet()).add(group);
+    }
+
+    groupsByBaseline.forEach(this::commitFileGroups);
+  }
+
+  private void commitFileGroups(long baselineSnapshotId, Set<RewriteFileGroup> fileGroups) {
     DataFileSet rewrittenDataFiles = DataFileSet.create();
     DataFileSet addedDataFiles = DataFileSet.create();
     DeleteFileSet danglingDVs = DeleteFileSet.create();
@@ -93,9 +108,9 @@ public class RewriteDataFilesCommitManager {
       danglingDVs.addAll(group.danglingDVs());
     }
 
-    RewriteFiles rewrite = table.newRewrite().validateFromSnapshot(startingSnapshotId);
+    RewriteFiles rewrite = table.newRewrite().validateFromSnapshot(baselineSnapshotId);
     if (useStartingSequenceNumber) {
-      long sequenceNumber = table.snapshot(startingSnapshotId).sequenceNumber();
+      long sequenceNumber = table.snapshot(baselineSnapshotId).sequenceNumber();
       rewrite.dataSequenceNumber(sequenceNumber);
     }
 

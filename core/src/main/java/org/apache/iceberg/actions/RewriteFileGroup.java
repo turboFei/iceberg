@@ -39,6 +39,7 @@ import org.apache.iceberg.util.DeleteFileSet;
  */
 public class RewriteFileGroup extends RewriteGroupBase<FileGroupInfo, FileScanTask, DataFile> {
   private final int outputSpecId;
+  private final Long baselineSnapshotId;
   private DataFileSet addedFiles = DataFileSet.create();
 
   public RewriteFileGroup(
@@ -48,8 +49,50 @@ public class RewriteFileGroup extends RewriteGroupBase<FileGroupInfo, FileScanTa
       long writeMaxFileSize,
       long inputSplitSize,
       int expectedOutputFiles) {
+    this(
+        info,
+        fileScanTasks,
+        outputSpecId,
+        writeMaxFileSize,
+        inputSplitSize,
+        expectedOutputFiles,
+        null);
+  }
+
+  /**
+   * Creates a group whose tasks were planned as of {@code baselineSnapshotId} instead of the
+   * snapshot the whole rewrite started from.
+   *
+   * @param baselineSnapshotId the snapshot the tasks reflect, or null for the starting snapshot
+   */
+  public RewriteFileGroup(
+      FileGroupInfo info,
+      List<FileScanTask> fileScanTasks,
+      int outputSpecId,
+      long writeMaxFileSize,
+      long inputSplitSize,
+      int expectedOutputFiles,
+      Long baselineSnapshotId) {
     super(info, fileScanTasks, writeMaxFileSize, inputSplitSize, expectedOutputFiles);
     this.outputSpecId = outputSpecId;
+    this.baselineSnapshotId = baselineSnapshotId;
+  }
+
+  /** Returns the snapshot this group's tasks reflect, or null for the starting snapshot. */
+  public Long baselineSnapshotId() {
+    return baselineSnapshotId;
+  }
+
+  /** Returns a copy of this group that holds the given tasks, planned as of the given snapshot. */
+  public RewriteFileGroup withTasks(List<FileScanTask> tasks, long newBaselineSnapshotId) {
+    return new RewriteFileGroup(
+        info(),
+        tasks,
+        outputSpecId,
+        maxOutputFileSize(),
+        inputSplitSize(),
+        expectedOutputFiles(),
+        newBaselineSnapshotId);
   }
 
   public void setOutputFiles(Set<DataFile> files) {

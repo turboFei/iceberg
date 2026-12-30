@@ -31,6 +31,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.stream.Collectors;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.FileScanTaskRefresher;
 import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.StructLike;
@@ -82,6 +83,18 @@ public class RewriteDataFilesSparkAction
 
   public static final boolean CACHE_DELETE_FILES_DEFAULT = false;
 
+  /**
+   * When true together with partial progress, a file group is re-planned against the latest
+   * snapshot before it is rewritten if commits since the starting snapshot affect it, so deletes
+   * committed before the group starts are applied while it is rewritten and do not conflict with
+   * its commit.
+   *
+   * <p>Defaults to false.
+   */
+  public static final String PARTIAL_PROGRESS_REFRESH_GROUPS = "partial-progress.refresh-groups";
+
+  public static final boolean PARTIAL_PROGRESS_REFRESH_GROUPS_DEFAULT = false;
+
   private static final Set<String> VALID_OPTIONS =
       ImmutableSet.of(
           MAX_CONCURRENT_FILE_GROUP_REWRITES,
@@ -95,6 +108,7 @@ public class RewriteDataFilesSparkAction
           OUTPUT_SPEC_ID,
           REMOVE_DANGLING_DELETES,
           CACHE_DELETE_FILES,
+          PARTIAL_PROGRESS_REFRESH_GROUPS,
           BinPackRewriteFilePlanner.MAX_FILES_TO_REWRITE);
 
   private static final ImmutableRewriteDataFiles.Result EMPTY_RESULT =
@@ -108,6 +122,9 @@ public class RewriteDataFilesSparkAction
   private int maxFailedCommits;
   private boolean partialProgressEnabled;
   private boolean removeDanglingDeletes;
+  private boolean refreshGroups;
+  private long startingSnapshotId;
+  private FileScanTaskRefresher refresher = null;
   private boolean useStartingSequenceNumber;
   private boolean caseSensitive;
   private String branch = SnapshotRef.MAIN_BRANCH;
@@ -222,6 +239,7 @@ public class RewriteDataFilesSparkAction
 
   @VisibleForTesting
   void init(long startingSnapshotId) {
+    this.startingSnapshotId = startingSnapshotId;
     this.planner =
         runner instanceof SparkShufflingFileRewriteRunner
             ? new SparkShufflingDataRewritePlanner(table, filter, startingSnapshotId, caseSensitive)
@@ -233,6 +251,48 @@ public class RewriteDataFilesSparkAction
     }
 
     validateAndInitOptions();
+  }
+
+  /**
+   * Re-plans a group as of the latest snapshot of the branch when commits since the group's
+   * baseline affect it. Returns the group itself when refreshing is off or nothing affects it.
+   */
+  @VisibleForTesting
+  RewriteFileGroup refresh(RewriteFileGroup group) {
+    if (!refreshGroups) {
+      return group;
+    }
+
+    long fromSnapshotId =
+        group.baselineSnapshotId() != null ? group.baselineSnapshotId() : startingSnapshotId;
+    long toSnapshotId;
+    synchronized (this) {
+      table.refresh();
+      toSnapshotId = table.snapshot(branch).snapshotId();
+      if (refresher == null) {
+        refresher = new FileScanTaskRefresher(table);
+      }
+    }
+
+    List<FileScanTask> tasks;
+    try {
+      // equality deletes only conflict with the commit when new files get the latest sequence
+      // number, and they are applied while rewriting in both cases
+      tasks =
+          refresher.refresh(
+              group.fileScanTasks(), fromSnapshotId, toSnapshotId, !useStartingSequenceNumber);
+    } catch (RuntimeException e) {
+      LOG.warn("Cannot refresh group {}, using its starting snapshot", group.info(), e);
+      return group;
+    }
+
+    if (tasks == null || tasks.isEmpty()) {
+      return group;
+    }
+
+    LOG.info(
+        "Refreshed group {} from snapshot {} to {}", group.info(), fromSnapshotId, toSnapshotId);
+    return group.withTasks(tasks, toSnapshotId);
   }
 
   @VisibleForTesting
@@ -353,7 +413,7 @@ public class RewriteDataFilesSparkAction
                       .dataFilesCount(fileGroup.inputFileNum())
                       .build());
             })
-        .run(fileGroup -> commitService.offer(rewriteFiles(plan, fileGroup)));
+        .run(fileGroup -> commitService.offer(rewriteFiles(plan, refresh(fileGroup))));
     rewriteService.shutdown();
 
     // stop commit service
@@ -434,6 +494,10 @@ public class RewriteDataFilesSparkAction
         PropertyUtil.propertyAsBoolean(
             options(), REMOVE_DANGLING_DELETES, REMOVE_DANGLING_DELETES_DEFAULT);
 
+    refreshGroups =
+        PropertyUtil.propertyAsBoolean(
+            options(), PARTIAL_PROGRESS_REFRESH_GROUPS, PARTIAL_PROGRESS_REFRESH_GROUPS_DEFAULT);
+
     boolean cacheDeleteFiles =
         PropertyUtil.propertyAsBoolean(options(), CACHE_DELETE_FILES, CACHE_DELETE_FILES_DEFAULT);
     spark()
@@ -447,6 +511,14 @@ public class RewriteDataFilesSparkAction
         "Cannot set %s to %s, the value must be positive.",
         MAX_CONCURRENT_FILE_GROUP_REWRITES,
         maxConcurrentFileGroupRewrites);
+
+    if (refreshGroups && !partialProgressEnabled) {
+      LOG.warn(
+          "Ignoring {}, it needs {} to be true",
+          PARTIAL_PROGRESS_REFRESH_GROUPS,
+          PARTIAL_PROGRESS_ENABLED);
+      refreshGroups = false;
+    }
 
     Preconditions.checkArgument(
         !partialProgressEnabled || maxCommits > 0,

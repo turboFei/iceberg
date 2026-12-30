@@ -48,6 +48,8 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
@@ -1185,6 +1187,167 @@ public class TestRewriteDataFilesAction extends TestBase {
     shouldHaveSnapshots(table, 1);
     shouldHaveNoOrphans(table);
     shouldHaveACleanCache(table);
+  }
+
+  @Test
+  public void testRefreshGroupsAppliesDeletesCommittedBeforeGroupStarts() {
+    testRefreshGroups(true, true);
+  }
+
+  @Test
+  public void testRefreshGroupsAppliesDeletesWithoutStartingSequenceNumber() {
+    testRefreshGroups(false, true);
+  }
+
+  @Test
+  public void testGroupFailsWithoutRefreshWhenDeletesCommittedBeforeGroupStarts() {
+    testRefreshGroups(true, false);
+  }
+
+  @Test
+  public void testRefreshGroupsWithNoConcurrentCommits() {
+    Table table = createTableWithTwoPartitions();
+    List<Object[]> originalData = currentData();
+
+    Result result =
+        basicRewrite(table)
+            .option(RewriteDataFiles.PARTIAL_PROGRESS_ENABLED, "true")
+            .option(RewriteDataFiles.PARTIAL_PROGRESS_MAX_COMMITS, "2")
+            .option(RewriteDataFilesSparkAction.PARTIAL_PROGRESS_REFRESH_GROUPS, "true")
+            .execute();
+
+    assertThat(result.rewriteResults()).hasSize(2);
+    assertThat(result.rewriteFailures()).isEmpty();
+    assertEquals("Data must not change", originalData, currentData());
+    // three appends and one commit per group
+    shouldHaveSnapshots(table, 5);
+  }
+
+  @Test
+  public void testRefreshGroupsIsIgnoredWithoutPartialProgress() {
+    Table table = createTableWithTwoPartitions();
+    List<Object[]> originalData = currentData();
+
+    Result result =
+        basicRewrite(table)
+            .option(RewriteDataFilesSparkAction.PARTIAL_PROGRESS_REFRESH_GROUPS, "true")
+            .execute();
+
+    assertThat(result.rewriteResults()).hasSize(2);
+    assertEquals("Data must not change", originalData, currentData());
+    // three appends and a single commit for both groups
+    shouldHaveSnapshots(table, 4);
+  }
+
+  private Table createTableWithTwoPartitions() {
+    Table table =
+        TABLES.create(
+            SCHEMA,
+            SPEC,
+            ImmutableMap.of(TableProperties.FORMAT_VERSION, String.valueOf(formatVersion)),
+            tableLocation);
+    for (int i = 0; i < 3; i++) {
+      writeRecords(
+          Lists.newArrayList(
+              new ThreeColumnRecord(1, "A" + i, "a" + i),
+              new ThreeColumnRecord(1, "B" + i, "b" + i),
+              new ThreeColumnRecord(2, "C" + i, "c" + i),
+              new ThreeColumnRecord(2, "D" + i, "d" + i)));
+    }
+
+    table.refresh();
+    shouldHaveFiles(table, 6);
+    return table;
+  }
+
+  /**
+   * Rewrites a table with two partitions, one file group each, one group at a time. After the first
+   * group is rewritten and before the second starts, a position delete and an equality delete are
+   * committed to the second group's partition.
+   *
+   * <p>Without refreshing, the second group is planned as of the starting snapshot: it does not see
+   * the deletes and its commit conflicts with the new position delete. With refreshing, the group
+   * is re-planned, applies both deletes while it is rewritten and commits.
+   */
+  private void testRefreshGroups(boolean useStartingSequenceNumber, boolean refresh) {
+    Table table = createTableWithTwoPartitions();
+    List<Object[]> originalData = currentData();
+    assertThat(originalData).hasSize(12);
+
+    RewriteDataFilesSparkAction realRewrite =
+        basicRewrite(table)
+            .option(RewriteDataFiles.PARTIAL_PROGRESS_ENABLED, "true")
+            .option(RewriteDataFiles.PARTIAL_PROGRESS_MAX_COMMITS, "2")
+            .option(RewriteDataFiles.MAX_CONCURRENT_FILE_GROUP_REWRITES, "1")
+            .option(
+                RewriteDataFiles.USE_STARTING_SEQUENCE_NUMBER,
+                Boolean.toString(useStartingSequenceNumber))
+            .option(
+                RewriteDataFilesSparkAction.PARTIAL_PROGRESS_REFRESH_GROUPS,
+                Boolean.toString(refresh));
+    RewriteDataFilesSparkAction spyRewrite = spy(realRewrite);
+
+    AtomicBoolean injected = new AtomicBoolean(false);
+    AtomicReference<List<Object[]>> expectedData = new AtomicReference<>();
+    doAnswer(
+            invocation -> {
+              RewriteFileGroup rewritten = (RewriteFileGroup) invocation.callRealMethod();
+              if (injected.compareAndSet(false, true)) {
+                int rewrittenPartition = rewritten.info().partition().get(0, Integer.class);
+                int otherPartition = rewrittenPartition == 1 ? 2 : 1;
+                commitDeletes(table, otherPartition);
+                expectedData.set(currentData());
+              }
+
+              return rewritten;
+            })
+        .when(spyRewrite)
+        .rewriteFiles(any(), any());
+
+    Result result = spyRewrite.execute();
+
+    // one row removed by the position delete and one by the equality delete
+    assertThat(expectedData.get()).hasSize(10);
+    assertEquals("Deleted rows must stay deleted", expectedData.get(), currentData());
+
+    if (refresh) {
+      assertThat(result.rewriteResults()).as("Both groups are committed").hasSize(2);
+      assertThat(result.rewriteFailures()).isEmpty();
+    } else {
+      assertThat(result.rewriteResults())
+          .as("The second group conflicts with the new position delete")
+          .hasSize(1);
+    }
+
+    shouldHaveACleanCache(table);
+  }
+
+  /** Commits a position delete (a DV on v3) and an equality delete to the given partition. */
+  private void commitDeletes(Table table, int partition) {
+    table.refresh();
+    DataFile dataFile =
+        TestHelpers.dataFiles(table).stream()
+            .filter(file -> file.partition().get(0, Integer.class) == partition)
+            .findFirst()
+            .get();
+
+    RowDelta rowDelta = table.newRowDelta();
+    if (formatVersion >= 3) {
+      try {
+        writeDV(table, dataFile.partition(), dataFile.location(), 1).forEach(rowDelta::addDeletes);
+      } catch (IOException e) {
+        throw new UncheckedIOException(e);
+      }
+    } else {
+      writePosDeletes(table, dataFile.partition(), dataFile.location(), 1)
+          .forEach(rowDelta::addDeletes);
+    }
+
+    rowDelta.commit();
+
+    // the "b" and "d" rows of the last write are not the rows the position delete removes
+    writeEqDeleteRecord(table, "c1", partition, "c3", partition == 1 ? "b2" : "d2");
+    table.refresh();
   }
 
   @Test
